@@ -94,6 +94,10 @@ export class SIPCore {
     private heartBeatIntervalMs: number = 30000;
 
     private callTimerHandle: ReturnType<typeof setInterval> | null = null;
+    private reconnectHandle: ReturnType<typeof setTimeout> | null = null;
+    private reconnecting: boolean = false;
+    private reconnectDelayMs: number = 5000;
+    private reconnectAllowed: boolean = true;
 
     private wssUrl!: string;
     private iceCandidateTimeout: ReturnType<typeof setTimeout> | null = null;
@@ -289,12 +293,14 @@ export class SIPCore {
             let new_config = await this.fetchConfig(this.hass);
             if (JSON.stringify(new_config) !== JSON.stringify(this.config)) {
                 console.info("Configuration changed, reloading SIP Core...");
+                this.reconnectAllowed = false;
                 this.ua.stop();
                 this.config = new_config;
                 await this.setupUser();
                 this.wssUrl = await this.fetchWSSUrl();
                 console.debug(`Connecting to ${this.wssUrl}...`);
                 this.ua.start();
+                this.reconnectAllowed = true;
                 this.triggerUpdate();
             }
         });
@@ -430,6 +436,8 @@ export class SIPCore {
 
         ua.on("registered", (e) => {
             console.info("Registered");
+            this.clearReconnectTimer();
+            this.reconnecting = false;
             this.triggerUpdate();
 
             if (this.heartBeatHandle != null) {
@@ -446,6 +454,18 @@ export class SIPCore {
             if (this.heartBeatHandle != null) {
                 clearInterval(this.heartBeatHandle);
             }
+
+            this.scheduleReconnect("unregistered");
+        });
+
+        ua.on("disconnected", (e) => {
+            console.warn("Disconnected", e);
+            this.triggerUpdate();
+            if (this.heartBeatHandle != null) {
+                clearInterval(this.heartBeatHandle);
+            }
+
+            this.scheduleReconnect("disconnected");
         });
         ua.on("registrationFailed", (e) => {
             console.error("Registration failed:", e);
@@ -454,12 +474,7 @@ export class SIPCore {
                 clearInterval(this.heartBeatHandle);
             }
 
-            if (e.cause === "Connection Error") {
-                console.error("Connection error. Retrying...");
-                setTimeout(() => {
-                    this.ua.start();
-                }, 5000);
-            }
+            this.scheduleReconnect(`registration failed: ${e.cause || "unknown"}`);
         });
         ua.on("newRTCSession", (e: RTCSessionEvent) => {
             console.debug(`New RTC Session: ${e.originator}`);
@@ -551,6 +566,49 @@ export class SIPCore {
             }
         });
         return ua;
+    }
+
+    private clearReconnectTimer() {
+        if (this.reconnectHandle != null) {
+            clearTimeout(this.reconnectHandle);
+            this.reconnectHandle = null;
+        }
+    }
+
+    private scheduleReconnect(reason: string) {
+        if (!this.reconnectAllowed) {
+            return;
+        }
+
+        if (this.reconnecting || this.reconnectHandle != null) {
+            return;
+        }
+
+        console.warn(`Scheduling SIP reconnect after ${reason}`);
+        this.reconnectHandle = setTimeout(async () => {
+            this.reconnectHandle = null;
+            if (!this.reconnectAllowed || this.reconnecting) {
+                return;
+            }
+
+            this.reconnecting = true;
+            try {
+                this.ua.stop();
+            } catch (error) {
+                console.debug("Ignoring error while stopping old UA before reconnect:", error);
+            }
+
+            try {
+                await this.setupUser();
+                this.wssUrl = await this.fetchWSSUrl();
+                console.debug(`Reconnecting to ${this.wssUrl}...`);
+                this.ua.start();
+            } catch (error) {
+                console.error("Reconnect attempt failed:", error);
+                this.reconnecting = false;
+                this.scheduleReconnect("retry after reconnect failure");
+            }
+        }, this.reconnectDelayMs);
     }
 
     private handleIceGatheringStateChangeEvent(e: any) {
