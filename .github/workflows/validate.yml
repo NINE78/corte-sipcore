@@ -11,8 +11,25 @@ permissions: {}
 jobs:
   validate-hacs:
     runs-on: ubuntu-latest
+    permissions:
+      administration: write
     steps:
+      - name: Configure repository for HACS
+        uses: actions/github-script@v7
+        with:
+          script: |
+            await github.rest.repos.update({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              has_issues: true,
+            });
+            await github.rest.repos.replaceAllTopics({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              names: ['home-assistant', 'hacs'],
+            });
       - name: HACS validation
         uses: hacs/action@main
         with:
           category: integration
+          github_token: ${{ secrets.GITHUB_TOKEN }}
