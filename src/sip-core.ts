@@ -102,6 +102,7 @@ export class SIPCore {
 
     private wssUrl!: string;
     private iceCandidateTimeout: ReturnType<typeof setTimeout> | null = null;
+    private localAudioStream: MediaStream | null = null;
 
     public remoteAudioStream: MediaStream | null = null;
     public remoteVideoStream: MediaStream | null = null;
@@ -183,6 +184,7 @@ export class SIPCore {
                 micStream = undefined;
             }
         }
+        this.localAudioStream = micStream || null;
 
         if (this.AudioOutputId !== null) {
             console.debug(`Using audio output device: ${this.AudioOutputId}`);
@@ -206,6 +208,57 @@ export class SIPCore {
             },
             pcConfig: this.config.ice_config,
         };
+    }
+
+    private setAudioSessionType(type: string) {
+        const nav = navigator as Navigator & { audioSession?: { type: string } };
+        if (!nav.audioSession) {
+            return;
+        }
+
+        try {
+            nav.audioSession.type = type;
+            console.debug(`Set browser audioSession.type to ${type}`);
+        } catch (error) {
+            console.debug(`Unable to set browser audioSession.type to ${type}:`, error);
+        }
+    }
+
+    private releaseCallMediaResources() {
+        const remoteAudio = document.getElementById("remoteAudio") as HTMLAudioElement | null;
+        if (remoteAudio) {
+            remoteAudio.pause();
+            remoteAudio.srcObject = null;
+            remoteAudio.removeAttribute("src");
+            remoteAudio.load();
+        }
+
+        if (this.localAudioStream) {
+            this.localAudioStream.getTracks().forEach((track) => track.stop());
+            this.localAudioStream = null;
+        }
+
+        if (this.remoteAudioStream) {
+            this.remoteAudioStream.getTracks().forEach((track) => track.stop());
+            this.remoteAudioStream = null;
+        }
+
+        if (this.remoteVideoStream) {
+            this.remoteVideoStream.getTracks().forEach((track) => track.stop());
+            this.remoteVideoStream = null;
+        }
+
+        this.setAudioSessionType("auto");
+    }
+
+    private cleanupAfterCall() {
+        window.dispatchEvent(new Event("sipcore-call-ended"));
+        this.RTCSession = null;
+        this.stopCallTimer();
+        this.stopOutgoingTone();
+        this.stopIncomingRingtone();
+        this.releaseCallMediaResources();
+        this.triggerUpdate();
     }
 
     get callState(): CALLSTATE {
@@ -412,6 +465,7 @@ export class SIPCore {
             console.warn("Not in incoming call state. Cannot answer.");
             return;
         }
+        this.setAudioSessionType("play-and-record");
         this.RTCSession?.answer(await this.callOptions());
         this.triggerUpdate();
     }
@@ -422,6 +476,7 @@ export class SIPCore {
     }
 
     async startCall(extension: string) {
+        this.setAudioSessionType("play-and-record");
         this.ua.call(extension, await this.callOptions());
     }
 
@@ -496,25 +551,11 @@ export class SIPCore {
 
             e.session.on("failed", (e: EndEvent) => {
                 console.warn("Call failed:", e);
-                window.dispatchEvent(new Event("sipcore-call-ended"));
-                this.RTCSession = null;
-                this.remoteVideoStream = null;
-                this.remoteAudioStream = null;
-                this.stopCallTimer();
-                this.stopOutgoingTone();
-                this.stopIncomingRingtone();
-                this.triggerUpdate();
+                this.cleanupAfterCall();
             });
             e.session.on("ended", (e: EndEvent) => {
                 console.info("Call ended:", e);
-                window.dispatchEvent(new Event("sipcore-call-ended"));
-                this.RTCSession = null;
-                this.remoteVideoStream = null;
-                this.remoteAudioStream = null;
-                this.stopCallTimer();
-                this.stopOutgoingTone();
-                this.stopIncomingRingtone();
-                this.triggerUpdate();
+                this.cleanupAfterCall();
             });
             e.session.on("accepted", (e: IncomingEvent) => {
                 console.info("Call accepted");
