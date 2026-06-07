@@ -98,6 +98,7 @@ export class SIPCore {
     private reconnecting: boolean = false;
     private reconnectDelayMs: number = 5000;
     private reconnectAllowed: boolean = true;
+    private lastHiddenAt: number | null = null;
 
     private wssUrl!: string;
     private iceCandidateTimeout: ReturnType<typeof setTimeout> | null = null;
@@ -119,6 +120,8 @@ export class SIPCore {
         // Bind event handlers
         this.handleRemoteTrackEvent = this.handleRemoteTrackEvent.bind(this);
         this.handleIceGatheringStateChangeEvent = this.handleIceGatheringStateChangeEvent.bind(this);
+        this.handleVisibilityChange = this.handleVisibilityChange.bind(this);
+        this.handlePageShow = this.handlePageShow.bind(this);
     }
 
     /** Returns the remote extension. Returns `null` if not in a call */
@@ -288,12 +291,16 @@ export class SIPCore {
 
     async init() {
         this.config = await this.fetchConfig(this.hass);
+        document.addEventListener("visibilitychange", this.handleVisibilityChange);
+        window.addEventListener("focus", this.handleVisibilityChange);
+        window.addEventListener("pageshow", this.handlePageShow);
         window.addEventListener("location-changed", async () => {
             console.debug("View changed, refresh config...");
             let new_config = await this.fetchConfig(this.hass);
             if (JSON.stringify(new_config) !== JSON.stringify(this.config)) {
                 console.info("Configuration changed, reloading SIP Core...");
                 this.reconnectAllowed = false;
+                this.clearReconnectTimer();
                 this.ua.stop();
                 this.config = new_config;
                 await this.setupUser();
@@ -438,6 +445,7 @@ export class SIPCore {
             console.info("Registered");
             this.clearReconnectTimer();
             this.reconnecting = false;
+            this.lastHiddenAt = null;
             this.triggerUpdate();
 
             if (this.heartBeatHandle != null) {
@@ -575,6 +583,32 @@ export class SIPCore {
         }
     }
 
+    private async restartConnection(reason: string) {
+        if (!this.reconnectAllowed || this.reconnecting) {
+            return;
+        }
+
+        this.clearReconnectTimer();
+        this.reconnecting = true;
+
+        try {
+            this.ua.stop();
+        } catch (error) {
+            console.debug("Ignoring error while stopping old UA before reconnect:", error);
+        }
+
+        try {
+            await this.setupUser();
+            this.wssUrl = await this.fetchWSSUrl();
+            console.debug(`Reconnecting to ${this.wssUrl} after ${reason}...`);
+            this.ua.start();
+        } catch (error) {
+            console.error("Reconnect attempt failed:", error);
+            this.reconnecting = false;
+            this.scheduleReconnect(`retry after reconnect failure: ${reason}`);
+        }
+    }
+
     private scheduleReconnect(reason: string) {
         if (!this.reconnectAllowed) {
             return;
@@ -587,28 +621,46 @@ export class SIPCore {
         console.warn(`Scheduling SIP reconnect after ${reason}`);
         this.reconnectHandle = setTimeout(async () => {
             this.reconnectHandle = null;
-            if (!this.reconnectAllowed || this.reconnecting) {
-                return;
-            }
-
-            this.reconnecting = true;
-            try {
-                this.ua.stop();
-            } catch (error) {
-                console.debug("Ignoring error while stopping old UA before reconnect:", error);
-            }
-
-            try {
-                await this.setupUser();
-                this.wssUrl = await this.fetchWSSUrl();
-                console.debug(`Reconnecting to ${this.wssUrl}...`);
-                this.ua.start();
-            } catch (error) {
-                console.error("Reconnect attempt failed:", error);
-                this.reconnecting = false;
-                this.scheduleReconnect("retry after reconnect failure");
-            }
+            await this.restartConnection(reason);
         }, this.reconnectDelayMs);
+    }
+
+    private handleVisibilityChange() {
+        if (document.visibilityState === "hidden") {
+            this.lastHiddenAt = Date.now();
+            return;
+        }
+
+        if (this.lastHiddenAt == null) {
+            return;
+        }
+
+        const hiddenDurationMs = Date.now() - this.lastHiddenAt;
+        this.lastHiddenAt = null;
+
+        if (hiddenDurationMs < 1000) {
+            return;
+        }
+
+        if (this.RTCSession !== null) {
+            return;
+        }
+
+        console.info("Home Assistant returned to the foreground, refreshing SIP connection...");
+        void this.restartConnection("foreground resume");
+    }
+
+    private handlePageShow(event: PageTransitionEvent) {
+        if (!event.persisted) {
+            return;
+        }
+
+        if (this.RTCSession !== null) {
+            return;
+        }
+
+        console.info("Page restored from cache, refreshing SIP connection...");
+        void this.restartConnection("page restored from cache");
     }
 
     private handleIceGatheringStateChangeEvent(e: any) {
