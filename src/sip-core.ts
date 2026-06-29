@@ -170,19 +170,18 @@ export class SIPCore {
 
     private async callOptions(): Promise<CallOptions> {
         let micStream: MediaStream | undefined = undefined;
-        if (this.AudioInputId !== null) {
-            console.debug(`Using audio input device: ${this.AudioInputId}`);
-            try {
-                micStream = await navigator.mediaDevices.getUserMedia({
-                    audio: {
-                        deviceId: { exact: this.AudioInputId },
-                    },
-                    video: this.config.sip_video,
-                });
-            } catch (err) {
-                console.error(`Error getting audio input: ${err}`);
-                micStream = undefined;
-            }
+        const audioConstraints: MediaTrackConstraints | boolean = this.AudioInputId
+            ? { deviceId: { exact: this.AudioInputId } }
+            : true;
+        console.debug(`Using audio input device: ${this.AudioInputId ?? "default"}`);
+        try {
+            micStream = await navigator.mediaDevices.getUserMedia({
+                audio: audioConstraints,
+                video: this.config.sip_video,
+            });
+        } catch (err) {
+            console.error(`Error getting audio input: ${err}`);
+            micStream = undefined;
         }
         this.localAudioStream = micStream || null;
 
@@ -198,8 +197,8 @@ export class SIPCore {
 
         return {
             mediaConstraints: {
-                audio: true,
-                video: this.config.sip_video,
+                audio: !micStream,
+                video: !micStream && this.config.sip_video,
             },
             mediaStream: micStream,
             rtcConstraints: {
@@ -639,6 +638,7 @@ export class SIPCore {
         }
 
         try {
+            await this.createHassioSession();
             await this.setupUser();
             this.wssUrl = await this.fetchWSSUrl();
             console.debug(`Reconnecting to ${this.wssUrl} after ${reason}...`);
